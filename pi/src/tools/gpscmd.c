@@ -1,6 +1,7 @@
 /* Send NMEA/PAIR commands to the GPS UART and print replies.
  * Usage: gpscmd [secs] 'PQTMVERNO' ...   (no commands: dump raw output) */
-#include "common.h"
+#include "serial.h"
+#include "util.h"
 
 #include <poll.h>
 #include <stdio.h>

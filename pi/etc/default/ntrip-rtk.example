@@ -6,5 +6,8 @@ NTRIP_USER=
 NTRIP_PASS=
 # Optional overrides
 #GPS_DEV=/dev/ttyS0
-#NMEA_TCP_PORT=10110
 #GGA_INTERVAL=10
+# Raw NMEA passthrough / one JSON fix per line (0 = off)
+#NMEA_TCP_PORT=10110
+#JSON_TCP_PORT=10111
+#STATUS_INTERVAL=30

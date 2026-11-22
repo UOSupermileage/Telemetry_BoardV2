@@ -59,6 +59,4 @@ pi/etc/default/ntrip-rtk
 *.nmconnection
 
 # Built C binaries
-pi/src/ntrip_rtk
-pi/src/gpscmd
-pi/src/can_reader
+pi/src/build/
