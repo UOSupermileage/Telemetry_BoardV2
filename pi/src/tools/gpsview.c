@@ -1,6 +1,11 @@
-/* gpsview: live terminal dashboard for ntrip_rtk's JSON feed.
+/* gpsview: live terminal dashboard for gpsd.
  *
- * Usage: gpsview [host] [port]        (default localhost 10111)
+ * Connects to gpsd, asks for its JSON stream (?WATCH) and shows the TPV
+ * (position/fix) and SKY (DOP/satellites) reports. gpsd owns the receiver and
+ * applies the RTK corrections, so RTK-FIXED / RTK-FLOAT appear here when the
+ * corrections are working.
+ *
+ * Usage: gpsview [host] [port]        (default localhost 2947)
  * Keys:  q or Ctrl-C to quit.
  *
  * Reconnects automatically. Set NO_COLOR=1 to disable colours. */
@@ -34,14 +39,15 @@ typedef struct {
 
 typedef struct {
     bool valid;
-    char time[32], fix[16], caster[8];
-    double lat, lon, alt, sep, speed, track, hdop, pdop, vdop, corr_age, rtcm;
+    char time[32], fix[16];
+    double lat, lon, alt, sep, speed, track, hdop, pdop, vdop, corr_age;
+    double eph, epv;        /* gpsd's estimated horizontal/vertical error, m */
     double used, view;
     sat sats[MAX_SATS];
     int nsats;
 } view;
 
-/* ---------- minimal reader for ntrip_rtk's flat JSON ---------- */
+/* ---------- minimal reader for gpsd's JSON ---------- */
 
 /* Value of "key" inside [s, end), or NULL. Objects here are flat. */
 static const char *jfind(const char *s, const char *end, const char *key)
@@ -75,48 +81,96 @@ static void jstr(const char *s, const char *end, const char *key, char *out, siz
     out[n] = 0;
 }
 
-static bool parse(const char *line, view *out)
+/* *dst = value of key, only if the key is present. */
+static void update(double *dst, const char *s, const char *end, const char *key)
+{
+    if (jfind(s, end, key))
+        *dst = jnum(s, end, key);
+}
+
+/* Fix label from TPV "mode" (1 none, 2 2D, 3 3D) and "status"
+ * (2 DGPS, 3 RTK fixed, 4 RTK float, 5 dead reckoning). */
+static void fix_name(int mode, int status, char *out, size_t size)
+{
+    const char *s = "none";
+    if (mode >= 2) {
+        switch (status) {
+        case 2: s = "DGPS"; break;
+        case 3: s = "RTK-FIXED"; break;
+        case 4: s = "RTK-FLOAT"; break;
+        case 5: s = "DR"; break;
+        default: s = mode == 2 ? "GPS-2D" : "GPS"; break;
+        }
+    }
+    snprintf(out, size, "%s", s);
+}
+
+/* gpsd "gnssid" to a system name. */
+static const char *gnss_name(int id)
+{
+    static const char *names[] = {"GPS", "SBAS", "Galileo", "BeiDou", "IMES", "QZSS", "GLONASS", "NavIC"};
+    return id >= 0 && id < (int)(sizeof names / sizeof *names) ? names[id] : "?";
+}
+
+/* A TPV fills the position fields, a SKY fills DOP and satellites; every
+ * other class (VERSION, DEVICES, WATCH, ...) is ignored. Returns true when
+ * the report updated the view. */
+static bool parse(const char *line, view *v)
 {
     const char *end = line + strlen(line);
-    if (!jfind(line, end, "class"))
-        return false;
-    const char *sats = strstr(line, "\"sats\":[");
-    const char *top = sats ? sats : end; /* "sats" is always last */
+    char cls[16];
+    jstr(line, end, "class", cls, sizeof cls);
 
-    view v = {.valid = true};
-    jstr(line, top, "time", v.time, sizeof v.time);
-    jstr(line, top, "fix", v.fix, sizeof v.fix);
-    jstr(line, top, "caster", v.caster, sizeof v.caster);
-    v.lat = jnum(line, top, "lat");
-    v.lon = jnum(line, top, "lon");
-    v.alt = jnum(line, top, "alt_msl_m");
-    v.sep = jnum(line, top, "geoid_sep_m");
-    v.speed = jnum(line, top, "speed_mps");
-    v.track = jnum(line, top, "track_deg");
-    v.used = jnum(line, top, "sats_used");
-    v.view = jnum(line, top, "sats_view");
-    v.hdop = jnum(line, top, "hdop");
-    v.pdop = jnum(line, top, "pdop");
-    v.vdop = jnum(line, top, "vdop");
-    v.corr_age = jnum(line, top, "corr_age_s");
-    v.rtcm = jnum(line, top, "rtcm_bytes");
-
-    for (const char *o = sats; o && v.nsats < MAX_SATS && (o = strchr(o, '{'));) {
-        const char *c = strchr(o, '}');
-        if (!c)
-            break;
-        sat *s = &v.sats[v.nsats++];
-        jstr(o, c, "sys", s->sys, sizeof s->sys);
-        s->prn = jint(o, c, "prn");
-        s->el = jint(o, c, "el");
-        s->az = jint(o, c, "az");
-        s->snr = jint(o, c, "snr");
-        const char *u = jfind(o, c, "used");
-        s->used = u && *u == 't';
-        o = c;
+    if (!strcmp(cls, "TPV")) {
+        jstr(line, end, "time", v->time, sizeof v->time);
+        fix_name(jint(line, end, "mode"), jint(line, end, "status"), v->fix, sizeof v->fix);
+        v->lat = jnum(line, end, "lat");
+        v->lon = jnum(line, end, "lon");
+        v->alt = jnum(line, end, "altMSL");
+        v->sep = jnum(line, end, "geoidSep");
+        v->speed = jnum(line, end, "speed");
+        v->track = jnum(line, end, "track");
+        v->corr_age = jnum(line, end, "dgpsAge");
+        v->eph = jnum(line, end, "eph");
+        v->epv = jnum(line, end, "epv");
+        v->valid = true;
+        return true;
     }
-    *out = v;
-    return true;
+
+    if (!strcmp(cls, "SKY")) {
+        const char *sats = strstr(line, "\"satellites\":[");
+        const char *top = sats ? sats : end; /* "satellites" comes last */
+        /* Some SKY reports carry only part of the data (e.g. just hdop):
+         * update what is present, keep the rest from earlier reports. */
+        update(&v->hdop, line, top, "hdop");
+        update(&v->pdop, line, top, "pdop");
+        update(&v->vdop, line, top, "vdop");
+        update(&v->used, line, top, "uSat");
+        update(&v->view, line, top, "nSat");
+        if (!sats)
+            return true;
+        v->nsats = 0;
+        for (const char *o = sats; v->nsats < MAX_SATS && (o = strchr(o, '{'));) {
+            const char *c = strchr(o, '}');
+            if (!c)
+                break;
+            sat *s = &v->sats[v->nsats++];
+            snprintf(s->sys, sizeof s->sys, "%s", gnss_name(jint(o, c, "gnssid")));
+            s->prn = jint(o, c, "svid");
+            if (s->prn < 0)
+                s->prn = jint(o, c, "PRN");
+            s->el = jint(o, c, "el");
+            s->az = jint(o, c, "az");
+            s->snr = jint(o, c, "ss");
+            const char *u = jfind(o, c, "used");
+            s->used = u && *u == 't';
+            o = c;
+        }
+        if (isnan(v->view))
+            v->view = v->nsats;
+        return true;
+    }
+    return false;
 }
 
 /* ---------- terminal ---------- */
@@ -196,7 +250,7 @@ static const char *fix_color(const char *fix)
         return GREEN;
     if (!strcmp(fix, "RTK-FLOAT"))
         return CYAN;
-    if (!strcmp(fix, "GPS") || !strcmp(fix, "DGPS"))
+    if (!strncmp(fix, "GPS", 3) || !strcmp(fix, "DGPS"))
         return YELLOW;
     return RED;
 }
@@ -288,9 +342,10 @@ static void render(const view *v, const char *where, bool connected, double age)
     out("  %sFix%s        %s%s", DIM, RESET, BOLD, fix_color(v->fix));
     cell(v->fix, 24, false);
     out("%s", RESET);
-    out("%sCaster%s    %s%s%s", DIM, RESET, strcmp(v->caster, "up") ? RED : GREEN, v->caster, RESET);
-    if (!isnan(v->rtcm))
-        out("  %s%.0f B RTCM%s", DIM, v->rtcm, RESET);
+    out("%sError est%s H ", DIM, RESET);
+    val(10, v->eph, 2, " m");
+    out("V ");
+    val(10, v->epv, 2, " m");
     endline();
 
     out("  %sLatitude%s   ", DIM, RESET);
@@ -404,11 +459,11 @@ static int dial(const char *host, const char *port)
 int main(int argc, char **argv)
 {
     if (argc > 3 || (argc > 1 && !strcmp(argv[1], "--help"))) {
-        printf("Usage: gpsview [host] [port]   (default localhost 10111)\n");
+        printf("Usage: gpsview [host] [port]   (default localhost 2947, gpsd)\n");
         return argc > 3;
     }
     const char *host = argc > 1 ? argv[1] : "localhost";
-    const char *port = argc > 2 ? argv[2] : "10111";
+    const char *port = argc > 2 ? argv[2] : "2947";
     char where[128];
     snprintf(where, sizeof where, "%s:%s", host, port);
 
@@ -417,7 +472,9 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     term_setup();
 
-    static view v;
+    static view v; /* numbers start unknown (shown as —) until gpsd reports them */
+    v.lat = v.lon = v.alt = v.sep = v.speed = v.track = v.corr_age = NAN;
+    v.hdop = v.pdop = v.vdop = v.eph = v.epv = v.used = v.view = NAN;
     static char buf[16384];
     size_t len = 0;
     int fd = -1;
@@ -429,6 +486,12 @@ int main(int argc, char **argv)
             fd = dial(host, port);
             next_dial = t + RETRY_S;
             len = 0;
+            /* gpsd sends nothing until a client asks for the JSON stream. */
+            static const char watch[] = "?WATCH={\"enable\":true,\"json\":true};\n";
+            if (fd >= 0 && write_all(fd, watch, sizeof watch - 1) < 0) {
+                close(fd);
+                fd = -1;
+            }
         }
 
         struct pollfd p[2] = {{STDIN_FILENO, POLLIN, 0}, {fd, POLLIN, 0}};
