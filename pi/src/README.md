@@ -12,7 +12,7 @@ gps/      ntrip_rtk: the GNSS service
   ntrip       non-blocking NTRIP client: RTCM in, GGA out, reconnects
   tcp_server  broadcast TCP server (NMEA and JSON outputs)
 tools/    gpscmd: send PAIR/PQTM commands to the receiver
-          gpsview: live terminal dashboard for the JSON feed
+          gpsview: live terminal dashboard for gpsd
 can/      can_reader: MCP2222 + MCP2518FD CAN reader
 tests/    parser tests on recorded LC29H sentences
 ```
@@ -51,14 +51,23 @@ signal bands, strongest SNR kept).
 
 ## Dashboard
 
+gpsview reads from gpsd (port 2947), not from ntrip_rtk: gpsd owns the
+receiver and applies the RTK corrections, so the dashboard and the car
+telemetry (`mcp_main`) can read the GPS at the same time.
+
 ```sh
-gpsview                   # on the Pi
-gpsview 100.86.124.80     # from any Linux machine on NetBird
+gpsview                                   # on the Pi
+ssh -L 2947:localhost:2947 uosm-pi        # from another machine on NetBird
+gpsview                                   #   ...then, in a second terminal
 ```
 
-Shows fix, position, altitude, speed/heading, DOPs, caster state and a
-satellite table (used first, strongest first). Reconnects on its own;
-`q` quits, `NO_COLOR=1` disables colours.
+gpsd listens only on localhost, hence the SSH tunnel for remote viewing.
+
+Shows fix (`none`, `GPS-2D`, `GPS`, `DGPS`, `RTK-FLOAT`, `RTK-FIXED`),
+position, altitude, speed/heading, DOPs, gpsd's estimated horizontal/vertical
+error (about 0.02 m once RTK is fixed), correction age and a satellite table
+(used first, strongest first). Reconnects on its own; `q` quits,
+`NO_COLOR=1` disables colours.
 
 The journal gets a status line every `STATUS_INTERVAL` seconds:
 
